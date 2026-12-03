@@ -1224,12 +1224,18 @@ const CLOUD_DEFAULT={url:'https://brskltiyfsbaygxujyaz.supabase.co',key:'sb_publ
 let cloudCfg=JSON.parse(localStorage.getItem('liuyue-cloud')||'null')||CLOUD_DEFAULT;
 let sess=JSON.parse(localStorage.getItem('liuyue-sess')||'null');
 let syncState={s:'off',msg:'',at:+localStorage.getItem('liuyue-lastsync')||0},syncing=false;
+let syncAbort=null,syncBeat=0,lastHidden=0; // syncBeat：同步最近一次有进展的时间
 const cloudReady=()=>!!(cloudCfg.url&&cloudCfg.key&&sess);
 function setSess(d){sess=d&&d.access_token?{access_token:d.access_token,refresh_token:d.refresh_token,expires_at:d.expires_at||Math.floor(now()/1000)+(d.expires_in||3600),user:{id:d.user.id,email:d.user.email}}:null;localStorage.setItem('liuyue-sess',JSON.stringify(sess))}
 async function api(path,{method='GET',body,headers={},raw=false,anon=false}={}){
   const h={apikey:cloudCfg.key,Authorization:'Bearer '+(!anon&&sess?sess.access_token:cloudCfg.key),...headers};
   if(body!==undefined&&!(body instanceof Blob)){h['Content-Type']='application/json';body=JSON.stringify(body)}
-  const r=await fetch(cloudCfg.url.replace(/\/+$/,'')+path,{method,headers:h,body});
+  // 每个请求都有超时：iOS 切后台时请求可能被挂起，既不成功也不报错
+  const size=body instanceof Blob?body.size:0,ctl=new AbortController(),tmo=setTimeout(()=>ctl.abort(),size?60000+size/100:(raw?60000:30000));
+  const outer=syncAbort;if(outer){if(outer.signal.aborted)ctl.abort();else outer.signal.addEventListener('abort',()=>ctl.abort(),{once:true})}
+  let r;try{r=await fetch(cloudCfg.url.replace(/\/+$/,'')+path,{method,headers:h,body,signal:ctl.signal})}
+  catch(e){clearTimeout(tmo);if(e.name==='AbortError'){const x=new Error('timeout');x.timeout=true;throw x}throw e}
+  clearTimeout(tmo);syncBeat=now();
   if(!r.ok){let m=null;try{m=await r.json()}catch(e){};const e=new Error((m&&(m.msg||m.error_description||m.message||m.error))||('HTTP '+r.status));e.status=r.status;throw e}
   if(raw)return r;const t=await r.text();return t?JSON.parse(t):null;
 }
@@ -1245,11 +1251,20 @@ function mergeState(a,b){
   for(const k of ['dog','careCfg'])out[k]=((b[k]&&b[k].u)||0)>((a[k]&&a[k].u)||0)?b[k]:a[k];
   return out;
 }
-const ERR_CN=[[/invalid login/i,'邮箱或密码不对'],[/not confirmed|confirm/i,'邮箱还没确认：去邮箱点一下确认链接再登录'],[/already registered|already exists/i,'这个邮箱已经注册过了，直接点「登录」'],[/rate limit|too many/i,'操作太频繁，过一会儿再试'],[/failed to fetch|network/i,'连不上云端，检查一下网络'],[/password.*(short|least)/i,'密码至少 6 位'],[/email.*invalid|invalid.*email/i,'邮箱格式不对']];
+const ERR_CN=[[/invalid login/i,'邮箱或密码不对'],[/not confirmed|confirm/i,'邮箱还没确认：去邮箱点一下确认链接再登录'],[/already registered|already exists/i,'这个邮箱已经注册过了，直接点「登录」'],[/rate limit|too many/i,'操作太频繁，过一会儿再试'],[/failed to fetch|network|load failed/i,'连不上云端，检查一下网络'],[/^timeout$/,'网络太慢或被中断了，再点一次「立即同步」'],[/refresh token/i,'登录过期了，请重新登录'],[/password.*(short|least)/i,'密码至少 6 位'],[/email.*invalid|invalid.*email/i,'邮箱格式不对']];
 function setSync(s,msg=''){for(const[r,t]of ERR_CN)if(msg&&r.test(msg)){msg=t;break}syncState.s=s;syncState.msg=msg;if(s==='ok'){syncState.at=now();localStorage.setItem('liuyue-lastsync',syncState.at)}refreshCloudUI()}
 const pushDoc=me=>api('/rest/v1/liuyue_docs',{method:'POST',body:{user_id:me,data:S,updated_at:new Date().toISOString()},headers:{Prefer:'resolution=merge-duplicates,return=minimal'}});
-async function syncNow(){
-  if(!cloudReady()||syncing)return;syncing=true;setSync('busy');
+async function syncNow(manual){
+  if(!cloudReady()){if(manual)toast('还没登录云端');return}
+  if(syncing){
+    // 上一次同步卡住了（切后台后请求被挂起，或 2 分钟没进展）：中止它，重新来
+    const stuck=lastHidden>syncBeat||now()-syncBeat>120000;
+    if(!stuck){if(manual)toast(syncState.msg?`正在同步，已传 ${syncState.msg}`:'正在同步，稍等一下');return}
+    if(syncAbort)syncAbort.abort();
+    for(let i=0;i<50&&syncing;i++)await new Promise(r=>setTimeout(r,100));
+    syncing=false;
+  }
+  syncing=true;syncBeat=now();syncAbort=new AbortController();setSync('busy');if(manual)toast('正在同步…');
   try{
     await ensureSession();const me=sess.user.id;
     const rows=await api(`/rest/v1/liuyue_docs?select=data&user_id=eq.${me}`);
@@ -1270,8 +1285,9 @@ async function syncNow(){
     if(gone.length){try{await api('/storage/v1/object/photos',{method:'DELETE',body:{prefixes:gone.flatMap(p=>[`${me}/${p.id}.jpg`,...(p.video&&p.vext?[`${me}/${p.id}.${p.vext}`]:[])])}});gone.forEach(p=>{p.purged=true;p.u=now()})}catch(e){}}
     save(false);await pushDoc(me);
     setSync('ok');renderAll();pullPhotos();
-  }catch(e){if(e.status===401)setSess(null);save(false);setSync('err',e.message)}
-  finally{syncing=false}
+    if(manual)toast(done?`已同步，传了 ${done} 个照片视频`:'已同步，云端是最新的');
+  }catch(e){if(e.status===401)setSess(null);save(false);setSync('err',e.message);if(manual)toast(e.status===401?'登录过期了，请重新登录':'同步失败：'+syncState.msg)}
+  finally{syncing=false;syncAbort=null}
 }
 async function pullPhotos(){
   const me=sess&&sess.user.id;if(!me)return;let n=0;
@@ -1309,7 +1325,7 @@ function cloudPanel(){
   const lbl={ok:'已同步',busy:'同步中…'+(syncState.msg?' 已传 '+syncState.msg:''),err:'同步失败',off:'等待同步'}[syncState.s];
   return `<div class="cloud"><span class="st" style="background:${SYNC_COL[syncState.s]}"></span>
     <div style="flex:1;min-width:0"><b style="font-size:15px;font-weight:900">${lbl}</b><div style="font-size:12px;color:var(--sub);font-weight:700;overflow:hidden;text-overflow:ellipsis">${esc(sess.user.email)} · ${t}</div>${syncState.s==='err'?`<div style="font-size:12px;color:#E5484D;font-weight:800;margin-top:2px">${esc(syncState.msg)}</div>`:''}</div>
-    <button class="chip" style="background:var(--bg);padding:8px 12px" onclick="syncNow()">立即同步</button></div>
+    <button class="chip" style="background:var(--bg);padding:8px 12px" onclick="syncNow(true)">${syncState.s==='busy'?'同步中…':'立即同步'}</button></div>
     <div class="row" style="margin-top:8px;cursor:pointer" onclick="signOut()"><span>退出登录</span><b>›</b></div>`;
 }
 function refreshCloudUI(){
@@ -1337,7 +1353,7 @@ async function authFromLink(){
     setSess({access_token:tok,refresh_token:h.get('refresh_token'),expires_in:+h.get('expires_in')||3600,user:u});toast('邮箱已确认，已经登录');}catch(e){toast('邮箱已确认，回到档案页登录一下')}
 }
 openDB().then(dbAll).then(async all=>{for(const[k,v]of Object.entries(all)){if(k.endsWith('#v'))vidCache[k.slice(0,-2)]=v;else photoCache[k]=v}renderAll();await authFromLink();await recheckVideos();syncNow()});
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')syncNow()});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')lastHidden=now();else syncNow()});
 if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
